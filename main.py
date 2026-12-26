@@ -85,6 +85,14 @@ def load_tables():
 
 
 MINS, DELT, MINS2 = load_tables()
+# Attach each tile's mins tables to its info, so the inner loop does
+# not branch on which group the moved tile belongs to.
+TINFO = [None if t == 0 else TINFO[t] + (MINS[TINFO[t][0]],
+                                         MINS[TINFO[t][2]])
+         for t in range(16)]
+TINFO2 = [None if t == 0 else TINFO2[t] + (MINS2[TINFO2[t][0]],
+                                           MINS2[TINFO2[t][2]])
+          for t in range(16)]
 
 
 def init_pidx(groups, mins_tables, pos):
@@ -119,8 +127,6 @@ def solve(board):
     rmin2 = mins2[0] + mins2[1] + mins2[2]
     rtmin2 = mins2[3] + mins2[4] + mins2[5]
     d0, d1, d2 = DELT
-    mn0, mn1, mn2 = MINS
-    mk0, mk1, mk2 = MINS2
     bq, tr, tbq, ttr = BINFO[blank]
     dn = tr[d0[(pidx[0] << 2) | bq]] + tr[d1[(pidx[1] << 2) | bq]] \
         + tr[d2[(pidx[2] << 2) | bq]]
@@ -136,12 +142,18 @@ def solve(board):
     # deepest nodes expand first, which reaches the goal with far
     # fewer expansions than a plain stack or queue.
     buckets = [[None] * 128 for _ in range(128)]
-    buckets[h][0] = [(state, blank, manh, rmin, rtmin, tuple(pidx),
-                      rmin2, rtmin2, tuple(pidx2))]
+    buckets[h][0] = [(state, blank, manh, rmin, rtmin, pidx,
+                      rmin2, rtmin2, pidx2)]
     seen = {state: 0}
     seen_get = seen.get
     curf = h
     curg = 0
+    adj = ADJ
+    tinfo = TINFO
+    tinfo2 = TINFO2
+    binfo = BINFO
+    md = MD
+    tp = TP
     while True:
         while True:
             stack = buckets[curf][curg]
@@ -160,61 +172,47 @@ def solve(board):
             return g
         ng = g + 1
         shift_blank = 4 * blank
-        tp_blank = TP[blank]
-        for nb, shift_nb in ADJ[blank]:
+        tp_blank = tp[blank]
+        for nb, shift_nb in adj[blank]:
             t = (state >> shift_nb) & 15
             nstate = state ^ (t << shift_nb) ^ (t << shift_blank)
             if seen_get(nstate, 999) <= ng:
                 continue
             seen[nstate] = ng
-            gi, shift, tgi, tshift = TINFO[t]
+            gi, shift, tgi, tshift, mnt, tmnt = tinfo[t]
             npidx = list(pidx)
             old = npidx[gi]
             npidx[gi] = old + ((blank - nb) << shift)
             told = npidx[3 + tgi]
-            npidx[3 + tgi] = told + ((tp_blank - TP[nb]) << tshift)
-            if gi == 0:
-                nrmin = rmin - mn0[old] + mn0[npidx[0]]
-            elif gi == 1:
-                nrmin = rmin - mn1[old] + mn1[npidx[1]]
-            else:
-                nrmin = rmin - mn2[old] + mn2[npidx[2]]
-            if tgi == 0:
-                nrtmin = rtmin - mn0[told] + mn0[npidx[3]]
-            elif tgi == 1:
-                nrtmin = rtmin - mn1[told] + mn1[npidx[4]]
-            else:
-                nrtmin = rtmin - mn2[told] + mn2[npidx[5]]
-            gi2, shift2, tgi2, tshift2 = TINFO2[t]
+            npidx[3 + tgi] = told + ((tp_blank - tp[nb]) << tshift)
+            nrmin = rmin - mnt[old] + mnt[npidx[gi]]
+            nrtmin = rtmin - tmnt[told] + tmnt[npidx[3 + tgi]]
+            gi2, shift2, tgi2, tshift2, mkt, tmkt = tinfo2[t]
             npidx2 = list(pidx2)
             old2 = npidx2[gi2]
             npidx2[gi2] = old2 + ((blank - nb) << shift2)
             told2 = npidx2[3 + tgi2]
-            npidx2[3 + tgi2] = told2 + ((tp_blank - TP[nb]) << tshift2)
-            if gi2 == 0:
-                nrmin2 = rmin2 - mk0[old2] + mk0[npidx2[0]]
-            elif gi2 == 1:
-                nrmin2 = rmin2 - mk1[old2] + mk1[npidx2[1]]
-            else:
-                nrmin2 = rmin2 - mk2[old2] + mk2[npidx2[2]]
-            if tgi2 == 0:
-                nrtmin2 = rtmin2 - mk0[told2] + mk0[npidx2[3]]
-            elif tgi2 == 1:
-                nrtmin2 = rtmin2 - mk1[told2] + mk1[npidx2[4]]
-            else:
-                nrtmin2 = rtmin2 - mk2[told2] + mk2[npidx2[5]]
-            bq, tr, tbq, ttr = BINFO[nb]
+            npidx2[3 + tgi2] = told2 + ((tp_blank - tp[nb]) << tshift2)
+            nrmin2 = rmin2 - mkt[old2] + mkt[npidx2[gi2]]
+            nrtmin2 = rtmin2 - tmkt[told2] + tmkt[npidx2[3 + tgi2]]
+            bq, tr, tbq, ttr = binfo[nb]
             dn = tr[d0[(npidx[0] << 2) | bq]] \
                 + tr[d1[(npidx[1] << 2) | bq]] \
                 + tr[d2[(npidx[2] << 2) | bq]]
             dt = ttr[d0[(npidx[3] << 2) | tbq]] \
                 + ttr[d1[(npidx[4] << 2) | tbq]] \
                 + ttr[d2[(npidx[5] << 2) | tbq]]
-            nmanh = manh + MD[t][(blank << 4) | nb]
-            nf = ng + nmanh + max(nrmin + dn, nrtmin + dt,
-                                  nrmin2, nrtmin2)
-            node = (nstate, nb, nmanh, nrmin, nrtmin, tuple(npidx),
-                    nrmin2, nrtmin2, tuple(npidx2))
+            nmanh = manh + md[t][(blank << 4) | nb]
+            best = nrmin + dn
+            if nrtmin + dt > best:
+                best = nrtmin + dt
+            if nrmin2 > best:
+                best = nrmin2
+            if nrtmin2 > best:
+                best = nrtmin2
+            nf = ng + nmanh + best
+            node = (nstate, nb, nmanh, nrmin, nrtmin, npidx,
+                    nrmin2, nrtmin2, npidx2)
             lst = buckets[nf][ng]
             if lst is None:
                 buckets[nf][ng] = [node]
