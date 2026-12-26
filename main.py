@@ -1,18 +1,21 @@
 import os
 import base64
 import lzma
-import zlib
 
 # Exact A* solver for the 4x4 sliding puzzle.
-# Heuristic: Manhattan distance plus the residual of three disjoint
-# five-tile pattern databases that also track the blank, read in the
-# normal orientation and in the transposed orientation, taking the
-# larger residual sum.  Each pattern table is stored as a residual
-# minimum over blank positions (mins) plus a two-bit delta for the
-# actual blank position, so a component value is mins + delta.
-# The heuristic never overshoots: in each orientation the three
-# groups partition the fifteen tiles, and a move slides exactly one
-# tile, so it is charged to exactly one group in that orientation.
+# Heuristic: Manhattan distance plus a pattern-database residual.
+# The first partition of the fifteen tiles into three groups of five
+# uses blank-aware pattern tables, read in the normal orientation and
+# in the transposed orientation.  A second partition contributes the
+# minimum of its blank-aware tables over the blank position, again in
+# both orientations.  The heuristic is the largest of those four
+# residual sums added to the Manhattan distance.  It never overshoots:
+# in each reading the three groups partition the tiles, and a move
+# slides exactly one tile, so it is charged to exactly one group.
+# The second partition's minimum can jump by more than one move, so
+# the heuristic is admissible but not consistent; the search below
+# therefore allows a board to be generated again with fewer moves and
+# lets the bucket scan move back to a smaller f.
 
 ADJ = []
 for _c in range(16):
@@ -34,6 +37,7 @@ for _t in range(1, 16):
     TT[_t] = TP[_t - 1] + 1
 
 GROUPS = [(1, 2, 3, 5, 6), (4, 7, 8, 11, 12), (9, 10, 13, 14, 15)]
+GROUPS2 = [(1, 2, 3, 6, 7), (4, 8, 11, 12, 15), (5, 9, 10, 13, 14)]
 
 MANH = [[abs(c // 4 - (t - 1) // 4) + abs(c % 4 - (t - 1) % 4)
          for c in range(16)] for t in range(16)]
@@ -43,15 +47,22 @@ for _t in range(16):
         for _nb, _ in ADJ[_blank]:
             MD[_t][(_blank << 4) | _nb] = MANH[_t][_blank] - MANH[_t][_nb]
 
-# Per tile: its group and slot shift in the normal reading, and its
-# group and slot shift in the transposed reading.
-TINFO = [None] * 16
-for _t in range(1, 16):
-    _gi = [i for i, tiles in enumerate(GROUPS) if _t in tiles][0]
-    _slot = GROUPS[_gi].index(_t)
-    _tgi = [i for i, tiles in enumerate(GROUPS) if TT[_t] in tiles][0]
-    _tslot = [i for i, x in enumerate(GROUPS[_tgi]) if TT[x] == _t][0]
-    TINFO[_t] = (_gi, 4 * _slot, _tgi, 4 * _tslot)
+
+def tile_info(groups):
+    # Per tile: its group and slot shift in the normal reading, and
+    # its group and slot shift in the transposed reading.
+    info = [None] * 16
+    for t in range(1, 16):
+        gi = [i for i, tiles in enumerate(groups) if t in tiles][0]
+        slot = groups[gi].index(t)
+        tgi = [i for i, tiles in enumerate(groups) if TT[t] in tiles][0]
+        tslot = [i for i, x in enumerate(groups[tgi]) if TT[x] == t][0]
+        info[t] = (gi, 4 * slot, tgi, 4 * tslot)
+    return info
+
+
+TINFO = tile_info(GROUPS)
+TINFO2 = tile_info(GROUPS2)
 
 TRANS = [bytes((((b >> (2 * s)) & 3) * 2) for b in range(256))
          for s in range(4)]
@@ -64,15 +75,33 @@ GOAL = sum(t << (4 * (t - 1)) for t in range(1, 16))
 def load_tables():
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "table.txt"), "rb") as f:
-        mins_enc, delt_enc = f.read().split(b"\n\n", 1)
-    mins_raw = lzma.decompress(base64.b64decode(mins_enc))
-    delt_raw = zlib.decompress(base64.b64decode(delt_enc))
-    mins = [mins_raw[i << 20:(i + 1) << 20] for i in range(3)]
-    delt = [delt_raw[i << 22:(i + 1) << 22] for i in range(3)]
-    return mins, delt
+        raw = lzma.decompress(base64.b64decode(f.read()))
+    # Layout: three mins tables (1 MiB each), three packed delta
+    # tables (4 MiB each), three second-partition mins tables.
+    mins = [raw[i << 20:(i + 1) << 20] for i in range(3)]
+    delt = [raw[(3 + 4 * i) << 20:(7 + 4 * i) << 20] for i in range(3)]
+    mins2 = [raw[(15 + i) << 20:(16 + i) << 20] for i in range(3)]
+    return mins, delt, mins2
 
 
-MINS, DELT = load_tables()
+MINS, DELT, MINS2 = load_tables()
+
+
+def init_pidx(groups, mins_tables, pos):
+    pidx = [0] * 6
+    mins = [0] * 6
+    for gi, tiles in enumerate(groups):
+        p = 0
+        for slot, t in enumerate(tiles):
+            p |= pos[t] << (4 * slot)
+        pidx[gi] = p
+        mins[gi] = mins_tables[gi][p]
+        p = 0
+        for slot, t in enumerate(tiles):
+            p |= TP[pos[TT[t]]] << (4 * slot)
+        pidx[3 + gi] = p
+        mins[3 + gi] = mins_tables[gi][p]
+    return pidx, mins
 
 
 def solve(board):
@@ -83,29 +112,21 @@ def solve(board):
     manh = 0
     for t in range(1, 16):
         manh += MANH[t][pos[t]]
-    pidx = [0] * 6
-    mins = [0] * 6
-    for gi, tiles in enumerate(GROUPS):
-        p = 0
-        for slot, t in enumerate(tiles):
-            p |= pos[t] << (4 * slot)
-        pidx[gi] = p
-        mins[gi] = MINS[gi][p]
-        p = 0
-        for slot, t in enumerate(tiles):
-            p |= TP[pos[TT[t]]] << (4 * slot)
-        pidx[3 + gi] = p
-        mins[3 + gi] = MINS[gi][p]
+    pidx, mins = init_pidx(GROUPS, MINS, pos)
+    pidx2, mins2 = init_pidx(GROUPS2, MINS2, pos)
     rmin = mins[0] + mins[1] + mins[2]
     rtmin = mins[3] + mins[4] + mins[5]
+    rmin2 = mins2[0] + mins2[1] + mins2[2]
+    rtmin2 = mins2[3] + mins2[4] + mins2[5]
     d0, d1, d2 = DELT
     mn0, mn1, mn2 = MINS
+    mk0, mk1, mk2 = MINS2
     bq, tr, tbq, ttr = BINFO[blank]
     dn = tr[d0[(pidx[0] << 2) | bq]] + tr[d1[(pidx[1] << 2) | bq]] \
         + tr[d2[(pidx[2] << 2) | bq]]
     dt = ttr[d0[(pidx[3] << 2) | tbq]] + ttr[d1[(pidx[4] << 2) | tbq]] \
         + ttr[d2[(pidx[5] << 2) | tbq]]
-    h = manh + max(rmin + dn, rtmin + dt)
+    h = manh + max(rmin + dn, rtmin + dt, rmin2, rtmin2)
     if h == 0:
         return 0
     state = 0
@@ -115,7 +136,8 @@ def solve(board):
     # deepest nodes expand first, which reaches the goal with far
     # fewer expansions than a plain stack or queue.
     buckets = [[None] * 128 for _ in range(128)]
-    buckets[h][0] = [(state, blank, manh, rmin, rtmin, tuple(pidx))]
+    buckets[h][0] = [(state, blank, manh, rmin, rtmin, tuple(pidx),
+                      rmin2, rtmin2, tuple(pidx2))]
     seen = {state: 0}
     seen_get = seen.get
     curf = h
@@ -127,9 +149,10 @@ def solve(board):
                 break
             curg -= 1
             if curg < 0:
-                curf += 2
+                curf += 1
                 curg = curf
-        state, blank, manh, rmin, rtmin, pidx = stack.pop()
+        state, blank, manh, rmin, rtmin, pidx, rmin2, rtmin2, pidx2 = \
+            stack.pop()
         g = curg
         if seen_get(state, 999) < g:
             continue
@@ -162,6 +185,24 @@ def solve(board):
                 nrtmin = rtmin - mn1[told] + mn1[npidx[4]]
             else:
                 nrtmin = rtmin - mn2[told] + mn2[npidx[5]]
+            gi2, shift2, tgi2, tshift2 = TINFO2[t]
+            npidx2 = list(pidx2)
+            old2 = npidx2[gi2]
+            npidx2[gi2] = old2 + ((blank - nb) << shift2)
+            told2 = npidx2[3 + tgi2]
+            npidx2[3 + tgi2] = told2 + ((tp_blank - TP[nb]) << tshift2)
+            if gi2 == 0:
+                nrmin2 = rmin2 - mk0[old2] + mk0[npidx2[0]]
+            elif gi2 == 1:
+                nrmin2 = rmin2 - mk1[old2] + mk1[npidx2[1]]
+            else:
+                nrmin2 = rmin2 - mk2[old2] + mk2[npidx2[2]]
+            if tgi2 == 0:
+                nrtmin2 = rtmin2 - mk0[told2] + mk0[npidx2[3]]
+            elif tgi2 == 1:
+                nrtmin2 = rtmin2 - mk1[told2] + mk1[npidx2[4]]
+            else:
+                nrtmin2 = rtmin2 - mk2[told2] + mk2[npidx2[5]]
             bq, tr, tbq, ttr = BINFO[nb]
             dn = tr[d0[(npidx[0] << 2) | bq]] \
                 + tr[d1[(npidx[1] << 2) | bq]] \
@@ -169,17 +210,20 @@ def solve(board):
             dt = ttr[d0[(npidx[3] << 2) | tbq]] \
                 + ttr[d1[(npidx[4] << 2) | tbq]] \
                 + ttr[d2[(npidx[5] << 2) | tbq]]
-            r = nrmin + dn
-            rt = nrtmin + dt
             nmanh = manh + MD[t][(blank << 4) | nb]
-            nf = ng + nmanh + (r if r > rt else rt)
-            node = (nstate, nb, nmanh, nrmin, nrtmin, tuple(npidx))
+            nf = ng + nmanh + max(nrmin + dn, nrtmin + dt,
+                                  nrmin2, nrtmin2)
+            node = (nstate, nb, nmanh, nrmin, nrtmin, tuple(npidx),
+                    nrmin2, nrtmin2, tuple(npidx2))
             lst = buckets[nf][ng]
             if lst is None:
                 buckets[nf][ng] = [node]
             else:
                 lst.append(node)
-            if nf == curf and ng > curg:
+            if nf < curf:
+                curf = nf
+                curg = ng
+            elif nf == curf and ng > curg:
                 curg = ng
 
 
