@@ -76,11 +76,11 @@ def load_tables():
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "table.txt"), "rb") as f:
         raw = lzma.decompress(base64.b64decode(f.read()))
-    # Layout: three mins tables (1 MiB each), three packed delta
-    # tables (4 MiB each), three second-partition mins tables.
+    # Layout: three mins tables (1 MiB each), three second-partition
+    # mins tables, then three packed delta tables (4 MiB each).
     mins = [raw[i << 20:(i + 1) << 20] for i in range(3)]
-    delt = [raw[(3 + 4 * i) << 20:(7 + 4 * i) << 20] for i in range(3)]
-    mins2 = [raw[(15 + i) << 20:(16 + i) << 20] for i in range(3)]
+    mins2 = [raw[(3 + i) << 20:(4 + i) << 20] for i in range(3)]
+    delt = [raw[(6 + 4 * i) << 20:(10 + 4 * i) << 20] for i in range(3)]
     return mins, delt, mins2
 
 
